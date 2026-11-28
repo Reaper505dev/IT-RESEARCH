@@ -1,0 +1,270 @@
+'use strict';
+// ShopBot backend: one file, zero dependencies, Node.js 18 or newer.
+// Serves the customer/shopkeeper web app from ./public and a JSON API under /api.
+const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
+
+// ---------- configuration (.env file or real environment variables) ----------
+try {
+  for (const l of fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/)) {
+    const m = l.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
+    if (m && !(m[1] in process.env)) process.env[m[1]] = m[2].replace(/^(["'])(.*)\1$/, '$2');
+  }
+} catch { /* no .env file: fine */ }
+const E = process.env;
+const PORT = +E.PORT || 3000;
+const PIN = E.SHOP_PIN || '1234';                       // shopkeeper PIN
+const KEY = E.ANTHROPIC_API_KEY || '';                  // leave empty to run without AI
+const MODEL = E.ANTHROPIC_MODEL || 'claude-haiku-5-5';
+const WA = (E.WHATSAPP_NUMBER || '').replace(/\D/g, ''); // e.g. 2567XXXXXXXX
+const AI_DAILY = +E.AI_DAILY_LIMIT || 500;              // cost guard: max AI replies per day
+const DB_FILE = E.DB_FILE || path.join(__dirname, 'data', 'db.json');
+const PUBLIC = path.join(__dirname, 'public');
+if (PIN === '1234') console.warn('WARNING: default shopkeeper PIN in use. Set SHOP_PIN before going live.');
+
+// ---------- data store (JSON file, written atomically) ----------
+const day = n => { const t = new Date(); t.setDate(t.getDate() + n); return t.toISOString().slice(0, 10); };
+const seed = () => ({
+  nextId: 101, orders: [],
+  shops: {
+    duka: { label: 'Duka', ico: '🏪', name: 'Mukono Market Duka', tag: 'Groceries & essentials', hours: 'Daily, 8:00 AM – 8:00 PM', o: 8, c: 20, items: [
+      { n: 'Rice', u: '1 kg bag', p: 4500, q: 120, x: day(300), k: ['omuceere'] },
+      { n: 'Sugar', u: '1 kg bag', p: 4000, q: 80, x: day(400), k: ['sukaali'] },
+      { n: 'Fresh milk', u: '500 ml pack', p: 1500, q: 6, x: day(4), k: ['amata', 'milk'] },
+      { n: 'Cooking oil', u: '1 litre', p: 7500, q: 30, x: day(200), k: ['mafuta'] },
+      { n: 'Bread', u: '500 g loaf', p: 3500, q: 15, x: day(3), k: ['omugaati'] }] },
+    pharmacy: { label: 'Pharmacy', ico: '💊', name: 'Mukono Care Pharmacy', tag: 'Medicines & health', hours: 'Mon–Sat, 8:00 AM – 9:00 PM', o: 8, c: 21, items: [
+      { n: 'Panadol', u: 'strip of 10', p: 2000, q: 60, x: day(500), k: ['paracetamol'] },
+      { n: 'Cough syrup', u: '100 ml bottle', p: 10000, q: 12, x: day(20), k: ['syrup'] },
+      { n: 'ORS', u: '1 sachet', p: 1000, q: 40, x: day(365), k: [] },
+      { n: 'Vitamin C', u: 'tub of 30', p: 5000, q: 8, x: day(250), k: [] }] },
+    hardware: { label: 'Hardware', ico: '🔧', name: 'Mukono Hardware & Tools', tag: 'Building & tools', hours: 'Mon–Sat, 7:30 AM – 6:00 PM', o: 8, c: 18, items: [
+      { n: 'Cement', u: '50 kg bag', p: 34000, q: 90, x: '', k: [] },
+      { n: 'Nails', u: '1 kg', p: 6000, q: 40, x: '', k: ['nail'] },
+      { n: 'Paint', u: '4 litre tin', p: 45000, q: 9, x: day(700), k: [] },
+      { n: 'Padlock', u: '1 piece', p: 8000, q: 25, x: '', k: [] }] }
+  }
+});
+let db;
+function save() {
+  fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
+  const tmp = DB_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(db, null, 1));
+  fs.renameSync(tmp, DB_FILE);
+}
+function load() { try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch { db = seed(); save(); } }
+
+// ---------- helpers ----------
+const fail = (code, msg) => Object.assign(new Error(msg), { code });
+const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+const findItem = (shop, name) => shop.items.find(i => same(i.n, name));
+const clock = () => new Date().toLocaleTimeString('en-GB', { timeZone: 'Africa/Kampala', hour: '2-digit', minute: '2-digit' });
+const r2 = n => Math.round(n * 100) / 100;
+
+const hits = new Map();
+function limit(req, key, max, ms = 60000) {
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+  const k = key + ip, now = Date.now(), a = (hits.get(k) || []).filter(t => now - t < ms);
+  if (a.length >= max) throw fail(429, 'Too many requests. Please slow down.');
+  a.push(now); hits.set(k, a);
+}
+setInterval(() => { const n = Date.now(); for (const [k, a] of hits) if (!a.some(t => n - t < 60000)) hits.delete(k); }, 60000).unref();
+
+const hash = s => crypto.createHash('sha256').update(String(s)).digest();
+function auth(req) {
+  if (!crypto.timingSafeEqual(hash(req.headers['x-shop-pin'] || ''), hash(PIN))) throw fail(401, 'Wrong or missing shopkeeper PIN');
+}
+
+// Safe arithmetic (no eval): + - * / x × ÷ ( ) % and commas
+function calc(ex) {
+  const s = String(ex).toLowerCase().replace(/ugx|,/g, '').replace(/[x×]/g, '*').replace(/÷/g, '/').replace(/−/g, '-').replace(/ /g, '');
+  if (!s || !/^[0-9.+*()%/-]+$/.test(s)) throw new Error('bad');
+  let i = 0;
+  const add = () => { let v = mul(); while (s[i] === '+' || s[i] === '-') { const o = s[i++], r = mul(); v = o === '+' ? v + r : v - r; } return v; };
+  const mul = () => { let v = un(); while (s[i] === '*' || s[i] === '/') { const o = s[i++], r = un(); if (o === '/' && r === 0) throw new Error('div0'); v = o === '*' ? v * r : v / r; } return v; };
+  const un = () => { if (s[i] === '-') { i++; return -un(); } return at(); };
+  const at = () => {
+    let v;
+    if (s[i] === '(') { i++; v = add(); if (s[i] !== ')') throw new Error('bad'); i++; }
+    else { const m = s.slice(i).match(/^[0-9]*[.]?[0-9]+/); if (!m) throw new Error('bad'); v = parseFloat(m[0]); i += m[0].length; }
+    while (s[i] === '%') { v /= 100; i++; }
+    return v;
+  };
+  const v = add();
+  if (i !== s.length || !isFinite(v)) throw new Error('bad');
+  return r2(v);
+}
+
+// ---------- business logic (prices and totals are always computed here, never trusted from the browser) ----------
+function createOrder(shopKey, items) {
+  const shop = db.shops[shopKey];
+  if (!shop) throw fail(400, 'Unknown shop');
+  if (!Array.isArray(items) || !items.length || items.length > 30) throw fail(400, 'No items in the order');
+  const lines = [];
+  for (const x of items) {
+    const it = findItem(shop, x && x.name), q = r2(+(x && x.qty));
+    if (!it) throw fail(400, 'We do not stock: ' + String(x && x.name).slice(0, 40));
+    if (!(q > 0) || q > 10000) throw fail(400, 'Invalid quantity for ' + it.n);
+    if (q > it.q) throw fail(400, 'Only ' + it.q + ' of ' + it.n + ' in stock');
+    lines.push({ n: it.n, u: it.u, p: it.p, q });
+  }
+  const o = { id: db.nextId++, shop: shopKey, t: clock(), at: new Date().toISOString(), items: lines,
+    total: Math.round(lines.reduce((a, l) => a + l.q * l.p, 0)), status: 'new', pay: 'Cash' };
+  db.orders.push(o);
+  if (db.orders.length > 2000) db.orders.splice(0, db.orders.length - 2000);
+  save();
+  return o;
+}
+function getOrder(id) { const o = db.orders.find(o => o.id === +id); if (!o) throw fail(404, 'Order not found'); return o; }
+function confirmOrder(o, pay) {
+  if (o.status !== 'new') throw fail(409, 'Order is already ' + o.status);
+  if (!['Cash', 'MoMo', 'Airtel', 'Credit'].includes(pay)) throw fail(400, 'Pick a payment method');
+  const shop = db.shops[o.shop];
+  for (const l of o.items) { const it = findItem(shop, l.n); if (!it || it.q < l.q) throw fail(409, 'Not enough stock for ' + l.n); }
+  for (const l of o.items) { const it = findItem(shop, l.n); it.q = r2(it.q - l.q); }
+  o.status = 'confirmed'; o.pay = pay; o.confirmedAt = new Date().toISOString();
+  save(); return o;
+}
+function addStock(b) {
+  const shop = db.shops[b.shop]; if (!shop) throw fail(400, 'Unknown shop');
+  const name = String(b.name || '').trim().slice(0, 60), q = +b.qty, p = +b.price;
+  if (!name || !(q > 0) || !(p > 0)) throw fail(400, 'Name, price and quantity are required');
+  const x = /^\d{4}-\d{2}-\d{2}$/.test(b.expiry || '') ? b.expiry : '';
+  const it = findItem(shop, name);
+  if (it) { it.q = r2(it.q + q); it.p = p; if (x) it.x = x; save(); return { restocked: true, item: it }; }
+  const n = { n: name, u: String(b.unit || '1 piece').slice(0, 40), p, q, x, k: [] };
+  shop.items.push(n); save(); return { restocked: false, item: n };
+}
+
+// ---------- live AI (the API key stays on the server) ----------
+let aiCount = { day: '', n: 0 };
+const systemPrompt = s => 'You are ShopBot, a friendly customer-service assistant for ' + s.name + ' (' + s.tag + ') in Mukono town, Uganda. Opening hours: ' + s.hours +
+  '. Prices are in UGX. Catalogue as name | pack | price | in stock: ' + s.items.map(i => [i.n, i.u, i.p, i.q].join(' | ')).join('; ') +
+  '. Rules: reply in the customer’s language (English, Luganda or Luglish) in one to three short plain-text sentences. Talk only about this shop. ' +
+  'Never invent products, prices or stock. Use the calculate tool for any arithmetic. Use place_order only when the customer clearly asks to buy specific catalogue items. ' +
+  'For health questions give no diagnosis and suggest asking the pharmacist. For complex problems offer to call the shopkeeper.';
+const tools = [
+  { name: 'calculate', description: 'Evaluate an arithmetic expression, for example 3*4500+2000. Returns the number.',
+    input_schema: { type: 'object', properties: { expression: { type: 'string' } }, required: ['expression'] } },
+  { name: 'place_order', description: 'Send an order to the shopkeeper. Item names must match the catalogue. Quantity is in packs as listed.',
+    input_schema: { type: 'object', properties: { items: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, qty: { type: 'number' } }, required: ['name', 'qty'] } } }, required: ['items'] } }
+];
+async function askAI(shopKey, message, history) {
+  const shop = db.shops[shopKey]; if (!shop) throw fail(400, 'Unknown shop');
+  if (!KEY || !message) return { text: null };
+  const today = day(0); if (aiCount.day !== today) aiCount = { day: today, n: 0 };
+  if (aiCount.n >= AI_DAILY) return { text: null };
+  aiCount.n++;
+  const raw = (Array.isArray(history) ? history : []).slice(-8)
+    .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+    .map(m => ({ role: m.role, content: m.content.slice(0, 600) }));
+  while (raw.length && raw[0].role !== 'user') raw.shift();
+  raw.push({ role: 'user', content: String(message).slice(0, 600) });
+  const msgs = [];
+  for (const m of raw) { const l = msgs[msgs.length - 1]; if (l && l.role === m.role) l.content += '\n' + m.content; else msgs.push(m); }
+  let order = null;
+  const run = (name, inp) => {
+    try {
+      if (name === 'calculate') return String(calc(inp.expression));
+      if (name === 'place_order') {
+        if (order) return 'An order was already sent in this chat turn.';
+        order = createOrder(shopKey, inp.items);
+        return 'Order #' + order.id + ' sent to the shop. Total UGX ' + order.total;
+      }
+    } catch (e) { return 'Error: ' + e.message; }
+    return 'Unknown tool';
+  };
+  for (let turn = 0; turn < 5; turn++) {
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST', signal: AbortSignal.timeout(20000),
+      headers: { 'content-type': 'application/json', 'x-api-key': KEY, 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({ model: MODEL, max_tokens: 400, system: systemPrompt(shop), tools, messages: msgs })
+    });
+    const d = await r.json();
+    if (!r.ok) throw fail(502, (d.error && d.error.message) || 'AI request failed');
+    if (d.stop_reason === 'tool_use') {
+      msgs.push({ role: 'assistant', content: d.content });
+      msgs.push({ role: 'user', content: d.content.filter(b => b.type === 'tool_use').map(b => ({ type: 'tool_result', tool_use_id: b.id, content: run(b.name, b.input || {}) })) });
+      continue;
+    }
+    return { text: d.content.filter(b => b.type === 'text').map(b => b.text).join('').trim() || null, order };
+  }
+  return { text: null, order };
+}
+
+// ---------- routes ----------
+const routes = [];
+const R = (m, p, fn, pub) => routes.push({ m, re: new RegExp('^' + p.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, pub });
+R('GET', '/api/health', () => ({ ok: true }), 1);
+R('GET', '/api/config', () => ({ whatsapp: WA, ai: !!KEY }), 1);
+R('GET', '/api/shops', () => db.shops, 1);
+R('POST', '/api/orders', ({ req, body }) => { limit(req, 'order', 10); return createOrder(body.shop, body.items); }, 1);
+R('POST', '/api/ai', async ({ req, body }) => { limit(req, 'ai', 15); return askAI(body.shop, body.message, body.history); }, 1);
+// everything below needs the shopkeeper PIN (header x-shop-pin)
+R('GET', '/api/orders', () => db.orders);
+R('POST', '/api/orders/:id/confirm', ({ params, body }) => confirmOrder(getOrder(params.id), body.pay));
+R('POST', '/api/orders/:id/decline', ({ params }) => { const o = getOrder(params.id); if (o.status !== 'new') throw fail(409, 'Order is already ' + o.status); o.status = 'declined'; save(); return o; });
+R('POST', '/api/stock', ({ body }) => addStock(body));
+R('POST', '/api/stock/restock', ({ body }) => {
+  const shop = db.shops[body.shop]; if (!shop) throw fail(400, 'Unknown shop');
+  const it = findItem(shop, body.name), q = +body.qty; if (!it || !(q > 0)) throw fail(400, 'Unknown item or quantity');
+  it.q = r2(it.q + q); save(); return it;
+});
+R('DELETE', '/api/stock', ({ url }) => {
+  const shop = db.shops[url.searchParams.get('shop')]; if (!shop) throw fail(400, 'Unknown shop');
+  const name = url.searchParams.get('name'), n = shop.items.length;
+  shop.items = shop.items.filter(i => !same(i.n, name));
+  if (shop.items.length === n) throw fail(404, 'Item not found');
+  save(); return { ok: true };
+});
+
+const send = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(obj)); };
+function readJson(req) {
+  return new Promise((ok, no) => {
+    let s = ''; req.on('data', c => { s += c; if (s.length > 1e5) { no(fail(413, 'Request too large')); req.destroy(); } });
+    req.on('end', () => { try { ok(s ? JSON.parse(s) : {}); } catch { no(fail(400, 'Invalid JSON')); } });
+    req.on('error', no);
+  });
+}
+async function handleApi(req, res, url) {
+  const hit = routes.filter(x => x.re.test(url.pathname));
+  const r = hit.find(x => x.m === req.method);
+  if (!r) return send(res, hit.length ? 405 : 404, { error: hit.length ? 'Method not allowed' : 'Not found' });
+  try {
+    if (!r.pub) { limit(req, 'auth', 60); auth(req); }
+    const params = r.re.exec(url.pathname).groups || {};
+    const body = req.method === 'GET' ? {} : await readJson(req);
+    send(res, 200, await r.fn({ req, url, params, body }));
+  } catch (e) {
+    const known = typeof e.code === 'number';
+    if (!known) console.error(e);
+    send(res, known ? e.code : 500, { error: known ? e.message : 'Server error' });
+  }
+}
+
+// ---------- static files (the web app) ----------
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.json': 'application/json' };
+const CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'";
+function serve(req, res, url) {
+  let p; try { p = decodeURIComponent(url.pathname); } catch { return send(res, 400, { error: 'Bad request' }); }
+  if (p.endsWith('/')) p += 'index.html';
+  const f = path.normalize(path.join(PUBLIC, p));
+  if (!f.startsWith(PUBLIC + path.sep)) return send(res, 403, { error: 'Forbidden' });
+  fs.readFile(f, (e, d) => {
+    if (e) return fs.readFile(path.join(PUBLIC, 'index.html'), (e2, d2) => {
+      if (e2) return send(res, 404, { error: 'Not found' });
+      res.writeHead(200, { 'content-type': MIME['.html'], 'content-security-policy': CSP }); res.end(d2);
+    });
+    const ext = path.extname(f);
+    res.writeHead(200, { 'content-type': MIME[ext] || 'application/octet-stream', 'cache-control': 'no-cache', ...(ext === '.html' ? { 'content-security-policy': CSP } : {}) });
+    res.end(d);
+  });
+}
+
+load();
+http.createServer((req, res) => {
+  res.setHeader('x-content-type-options', 'nosniff');
+  const url = new URL(req.url, 'http://localhost');
+  if (url.pathname.startsWith('/api/')) return handleApi(req, res, url);
+  if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'Method not allowed' });
+  serve(req, res, url);
+}).listen(PORT, () => console.log(`ShopBot running on http://localhost:${PORT}  (AI ${KEY ? 'on' : 'off'}, data: ${DB_FILE})`));
